@@ -187,6 +187,18 @@ for p in premises:
         print(m["meterNumber"], m["fuelType"])
 ```
 
+## Persisting the sign-in
+
+To avoid a full login after a restart, save the sign-in and restore it before first use:
+
+```python
+state = client.export_auth_state()  # JSON-serializable dict
+...
+ok = await client.restore_auth_state(state)  # True if a usable token was restored
+```
+
+The state holds bearer tokens and SSO cookies (never your username or password). Store it like a credential. Expired or malformed state is ignored and a normal login happens as usual.
+
 ## Examples
 
 ```bash
