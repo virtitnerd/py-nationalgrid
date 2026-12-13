@@ -6,10 +6,13 @@ import random
 import time
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta
-from typing import Any, Self
+from email.utils import formatdate, parsedate_to_datetime
+from http.cookies import Morsel, SimpleCookie
+from typing import Any, Self, TypeGuard
 from urllib.parse import urljoin
 
 import aiohttp
+from yarl import URL
 
 from .auth import NationalGridAuth, NationalGridBusinessAuth
 from .config import NationalGridConfig, RetryConfig
@@ -88,6 +91,87 @@ logger = logging.getLogger(__name__)
 
 # Buffer time before actual expiration to refresh token (5 minutes)
 TOKEN_EXPIRY_BUFFER_SECONDS = 300
+
+# Schema version of the dict produced by export_auth_state.
+AUTH_STATE_VERSION = 1
+_AUTH_COOKIE_DOMAINS = ("nationalgrid.com", "nationalgridus.com")
+
+
+def _is_auth_cookie_domain(domain: str) -> bool:
+    return any(domain == d or domain.endswith("." + d) for d in _AUTH_COOKIE_DOMAINS)
+
+
+def _parse_cookie_expires(value: Any) -> float | None:
+    if not value:
+        return None
+    try:
+        return parsedate_to_datetime(str(value)).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_number(value: Any) -> TypeGuard[float]:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _parse_auth_state(
+    state: Mapping[str, Any], now: float
+) -> tuple[str, float, str | None, tuple[str, float] | None, list[dict[str, Any]]] | None:
+    """Validate an exported state; return None if it holds no usable consumer token."""
+    if not isinstance(state, Mapping) or state.get("version") != AUTH_STATE_VERSION:
+        return None
+    token = state.get("access_token")
+    expires_at = state.get("expires_at")
+    if not isinstance(token, str) or not token or not _is_number(expires_at):
+        return None
+    if now >= expires_at - TOKEN_EXPIRY_BUFFER_SECONDS:
+        return None
+    sub = state.get("sub")
+    if not isinstance(sub, str):
+        sub = None
+    business: tuple[str, float] | None = None
+    raw_business = state.get("business")
+    if isinstance(raw_business, Mapping):
+        id_token = raw_business.get("id_token")
+        b_exp = raw_business.get("expires_at")
+        if (
+            isinstance(id_token, str)
+            and id_token
+            and _is_number(b_exp)
+            and now < b_exp - TOKEN_EXPIRY_BUFFER_SECONDS
+        ):
+            business = (id_token, float(b_exp))
+    cookies: list[dict[str, Any]] = []
+    raw_cookies = state.get("cookies")
+    if isinstance(raw_cookies, list):
+        for item in raw_cookies:
+            if not isinstance(item, Mapping):
+                continue
+            name, value = item.get("name"), item.get("value")
+            domain, path = item.get("domain"), item.get("path")
+            exp = item.get("expires")
+            if not (
+                isinstance(name, str)
+                and name
+                and isinstance(value, str)
+                and isinstance(domain, str)
+                and _is_auth_cookie_domain(domain.lstrip("."))
+                and isinstance(path, str)
+            ):
+                continue
+            if exp is not None and not (_is_number(exp) and exp > now):
+                continue
+            cookies.append(
+                {
+                    "name": name,
+                    "value": value,
+                    "domain": domain.lstrip("."),
+                    "path": path or "/",
+                    "expires": exp,
+                }
+            )
+    return token, float(expires_at), sub, business, cookies
+
 
 # amiEnergyUsages15Min caps responses at ~10 000 records regardless of date range,
 # and the Azure Application Gateway enforces a backend timeout.  Empirically the
@@ -198,6 +282,8 @@ class NationalGridClient:
         self._auth_lock = asyncio.Lock()
         self._session_lock = asyncio.Lock()
         self._login_data: LoginData = {}
+        # True while the consumer token came from restore_auth_state, not a login here.
+        self._consumer_restored = False
 
     @property
     def config(self) -> NationalGridConfig:
@@ -780,12 +866,102 @@ class NationalGridClient:
             if token and expires_in:
                 self._access_token = token
                 self._token_expires_at = time.time() + expires_in
+                self._consumer_restored = False
                 logger.debug("Access token refreshed, expires in %d seconds", expires_in)
             else:
                 self._access_token = None
                 self._token_expires_at = None
 
         return self._access_token
+
+    def export_auth_state(self) -> dict[str, Any]:
+        """
+        Export the cached sign-in as a JSON-serializable dict.
+
+        Includes bearer tokens and SSO cookies (never the username or
+        password); store it like a credential. Tokens within the expiry
+        buffer are omitted. Pass the result to `restore_auth_state`.
+        """
+        now = time.time()
+        state: dict[str, Any] = {"version": AUTH_STATE_VERSION}
+        if (
+            self._access_token
+            and self._token_expires_at
+            and now < self._token_expires_at - TOKEN_EXPIRY_BUFFER_SECONDS
+        ):
+            state["access_token"] = self._access_token
+            state["expires_at"] = self._token_expires_at
+        if sub := self._login_data.get("sub"):
+            state["sub"] = sub
+        if (
+            self._business_id_token
+            and self._business_token_expires_at
+            and now < self._business_token_expires_at - TOKEN_EXPIRY_BUFFER_SECONDS
+        ):
+            state["business"] = {
+                "id_token": self._business_id_token,
+                "expires_at": self._business_token_expires_at,
+            }
+        cookies: list[dict[str, Any]] = []
+        if self._session is not None and not self._session.closed:
+            for morsel in self._session.cookie_jar:
+                domain = str(morsel["domain"] or "").lstrip(".")
+                if not _is_auth_cookie_domain(domain):
+                    continue
+                expires = _parse_cookie_expires(morsel["expires"])
+                if expires is not None and expires <= now:
+                    continue
+                cookies.append(
+                    {
+                        "name": morsel.key,
+                        "value": morsel.value,
+                        "domain": domain,
+                        "path": morsel["path"] or "/",
+                        "expires": expires,
+                    }
+                )
+        state["cookies"] = cookies
+        return state
+
+    async def restore_auth_state(self, state: Mapping[str, Any]) -> bool:
+        """
+        Restore a sign-in previously produced by `export_auth_state`.
+
+        Call once before first use. Never raises on malformed input.
+
+        Returns:
+            bool: True if a usable (unexpired) consumer token was restored.
+        """
+        try:
+            parsed = _parse_auth_state(state, time.time())
+        except Exception as err:  # defensive: never raise on bad input
+            logger.debug("Ignoring unreadable auth state: %s", err)
+            return False
+        if parsed is None:
+            return False
+        token, expires_at, sub, business, cookies = parsed
+        session = await self._ensure_session()
+        async with self._auth_lock:
+            self._access_token = token
+            self._token_expires_at = expires_at
+            self._consumer_restored = True
+            if sub:
+                self._login_data["sub"] = sub
+        if business:
+            async with self._business_auth_lock:
+                self._business_id_token, self._business_token_expires_at = business
+        for cookie in cookies:
+            morsel: Morsel[str] = Morsel()
+            morsel.set(cookie["name"], cookie["value"], cookie["value"])
+            morsel["domain"] = cookie["domain"]
+            morsel["path"] = cookie["path"]
+            morsel["secure"] = True
+            if cookie["expires"] is not None:
+                morsel["expires"] = formatdate(cookie["expires"], usegmt=True)
+            jar: SimpleCookie = SimpleCookie()
+            jar[cookie["name"]] = morsel
+            session.cookie_jar.update_cookies(jar, URL(f"https://{cookie['domain']}/"))
+        return True
 
     async def _get_business_id_token(self) -> str | None:
         """
@@ -825,13 +1001,31 @@ class NationalGridClient:
             business_auth = NationalGridBusinessAuth()
             login_data: LoginData = LoginData()
             try:
-                result = await business_auth.async_login(
-                    session,
-                    self._config.username or "",
-                    self._config.password or "",
-                    login_data,
-                    timeout=self._config.timeout,
-                )
+                try:
+                    result = await business_auth.async_login(
+                        session,
+                        self._config.username or "",
+                        self._config.password or "",
+                        login_data,
+                        timeout=self._config.timeout,
+                    )
+                except CannotConnectError:
+                    if not self._consumer_restored:
+                        raise
+                    # Restored token without usable SSO cookies: log in once to refill them.
+                    logger.debug("Silent SSO failed after restore, forcing consumer login")
+                    self._consumer_restored = False
+                    async with self._auth_lock:
+                        self._access_token = None
+                        self._token_expires_at = None
+                    await self._get_access_token(session)
+                    result = await business_auth.async_login(
+                        session,
+                        self._config.username or "",
+                        self._config.password or "",
+                        login_data,
+                        timeout=self._config.timeout,
+                    )
             except (InvalidAuthError, CannotConnectError):
                 raise
             except Exception as err:
