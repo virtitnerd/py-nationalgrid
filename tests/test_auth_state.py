@@ -242,3 +242,54 @@ async def test_export_never_contains_credentials(session: aiohttp.ClientSession)
     dumped = json.dumps(client.export_auth_state())
     assert "s3cret-pw" not in dumped
     assert "user@example.com" not in dumped
+
+
+def _morsel(name: str, domain: str, expires: str = "") -> Any:
+    from http.cookies import Morsel
+
+    morsel: Morsel[str] = Morsel()
+    morsel.set(name, "v", "v")
+    morsel["domain"] = domain
+    morsel["path"] = "/"
+    morsel["expires"] = expires
+    return morsel
+
+
+@pytest.mark.asyncio
+async def test_export_skips_foreign_and_expired_cookies() -> None:
+    from email.utils import formatdate
+    from types import SimpleNamespace
+
+    client = NationalGridClient(config=_config())
+    future = formatdate(time.time() + HOUR, usegmt=True)
+    past = formatdate(time.time() - HOUR, usegmt=True)
+    client._session = SimpleNamespace(  # type: ignore[assignment]
+        closed=False,
+        cookie_jar=[
+            _morsel("keep", "login.nationalgrid.com", future),
+            _morsel("session", ".nationalgridus.com"),
+            _morsel("foreign", "example.com", future),
+            _morsel("stale", "login.nationalgrid.com", past),
+            _morsel("garbled", "login.nationalgrid.com", "not a date"),
+        ],
+    )
+
+    cookies = {c["name"]: c for c in client.export_auth_state()["cookies"]}
+
+    assert set(cookies) == {"keep", "session", "garbled"}
+    assert cookies["keep"]["expires"] == pytest.approx(time.time() + HOUR, abs=5)
+    assert cookies["session"]["domain"] == "nationalgridus.com"
+    assert cookies["session"]["expires"] is None
+    assert cookies["garbled"]["expires"] is None
+
+
+class _ExplodingState(dict):  # type: ignore[type-arg]
+    def get(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("boom")
+
+
+@pytest.mark.asyncio
+async def test_restore_never_raises_on_unreadable_state() -> None:
+    client = NationalGridClient(config=_config())
+
+    assert await client.restore_auth_state(_ExplodingState()) is False
